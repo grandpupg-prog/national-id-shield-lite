@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.3.7-lite"
+VERSION = "1.3.8-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -241,6 +241,7 @@ class FileResult:
     method: str = ""
     error: str = ""
     destination: Optional[Path] = None
+    incomplete: bool = False   # stopped mid-file: verdict is not final
 
     @property
     def best(self) -> Optional[IdVerdict]:
@@ -352,6 +353,11 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
             if log and total_pages > 30 and i and i % 10 == 0:
                 log(f"   … وصلت صفحة {i} من {total_pages}")
             if should_stop and should_stop():
+                # Stopped before every page was checked. Unless an ID is
+                # already confirmed, this verdict must not be recorded as
+                # final (a "clean" here could hide an ID on a later page).
+                if result.status != "confirmed":
+                    result.incomplete = True
                 break
             result.pages_checked += 1
             text = page_texts[i] if i < len(page_texts) else ""
@@ -444,7 +450,11 @@ class Organiser:
         db = sqlite3.connect(self.state_path)
         db.execute("""CREATE TABLE IF NOT EXISTS processed(
             path TEXT, size INTEGER, mtime REAL, status TEXT,
+            deep INTEGER DEFAULT 0,
             PRIMARY KEY(path, size, mtime))""")
+        cols = {row[1] for row in db.execute("PRAGMA table_info(processed)")}
+        if "deep" not in cols:  # state.db from an older version
+            db.execute("ALTER TABLE processed ADD COLUMN deep INTEGER DEFAULT 0")
         return db
 
     # -- discovery -----------------------------------------------------
@@ -520,10 +530,8 @@ class Organiser:
             folder = self.cfg.output_dir / "أرقام_مستخرجة_تجريبي"
             folder.mkdir(parents=True, exist_ok=True)
             txt_path = folder / (result.path.stem + ".txt")
-        lines = [f"الملف: {result.path.name}", ""]
-        for v in result.verdicts:
-            label = "مؤكد" if v.status == "confirmed" else "محتاج مراجعة"
-            lines.append(f"{v.digits}\t({label} - ثقة {v.score}٪)")
+        # One national ID per line, nothing else (user request).
+        lines = [v.digits for v in result.verdicts]
         txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self.log(f"🧪 تجريبي: اتكتب {txt_path.name} فيه "
                  f"{len(result.verdicts)} رقم — خلي بالك، فيه الأرقام كاملة.")
@@ -593,12 +601,19 @@ class Organiser:
                     break
                 stat = path.stat()
                 seen = db.execute(
-                    "SELECT status FROM processed WHERE path=? AND size=? AND mtime=?",
+                    "SELECT status, deep FROM processed "
+                    "WHERE path=? AND size=? AND mtime=?",
                     (str(path), stat.st_size, stat.st_mtime)).fetchone()
-                if seen and self.cfg.mode != "report_only":
+                seen_deep = bool(seen and seen[1])
+                # A normal scan never redoes finished files. A DEEP scan
+                # redoes files only ever scanned normally (or by sampling),
+                # otherwise "deep-check the clean ones" would skip them all.
+                if (seen and self.cfg.mode != "report_only"
+                        and (not self.cfg.deep or seen_deep)):
                     self.counts["skipped"] += 1
                     continue
                 file_started = time.time()
+                interrupted = False
                 try:
                     digest = self._file_hash(path)
                     cached = self._hash_cache.get(digest) if digest else None
@@ -634,11 +649,23 @@ class Organiser:
                                 result.pages_checked = max(
                                     result.pages_checked,
                                     deep_result.pages_checked)
-                        if digest:
+                                if (deep_result.incomplete
+                                        and result.status != "confirmed"):
+                                    result.incomplete = True
+                        if digest and not result.incomplete:
                             self._hash_cache[digest] = (
                                 result.status, list(result.verdicts),
                                 result.pages_checked, result.error)
-                    self._place(result, manifest)
+                    if result.incomplete:
+                        # Stopped mid-file: do not move it, do not record it
+                        # as clean/probable, do not mark it processed. The
+                        # next run rescans it from the start.
+                        interrupted = True
+                        self.log(f"⏸️ وقفت أثناء فحص {path.name}، فمش "
+                                 f"هسجّله كنتيجة نهائية — هيتفحص من الأول "
+                                 f"المرة الجاية.")
+                    else:
+                        self._place(result, manifest)
                 except Exception as exc:  # one bad file never kills the scan
                     result = FileResult(path=path, status="error",
                                         error=f"{type(exc).__name__}: {exc}")
@@ -647,6 +674,8 @@ class Organiser:
                         self._place(result, manifest)
                     except Exception:
                         pass  # still recorded in report/summary below
+                if interrupted:
+                    break  # nothing recorded for the half-scanned file
                 self.counts[result.status] = self.counts.get(result.status, 0) + 1
                 slowest.append((time.time() - file_started, path.name))
                 if result.status == "error":
@@ -665,8 +694,10 @@ class Organiser:
                     result.error,
                 ])
                 report.flush()
-                db.execute("INSERT OR REPLACE INTO processed VALUES (?,?,?,?)",
-                           (str(path), stat.st_size, stat.st_mtime, result.status))
+                db.execute(
+                    "INSERT OR REPLACE INTO processed VALUES (?,?,?,?,?)",
+                    (str(path), stat.st_size, stat.st_mtime, result.status,
+                     1 if (self.cfg.deep or seen_deep) else 0))
                 db.commit()
                 label = {"confirmed": "🔴 رقم قومي مؤكد",
                          "probable": "🟡 محتاج مراجعة",
