@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.0.0-lite"
+VERSION = "1.1.0-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}

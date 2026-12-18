@@ -1,0 +1,14 @@
+"""EXE entry point: run the newest downloaded code update if present,
+otherwise the bundled code. Keeps the heavy EXE download one-time only."""
+import sys
+
+import updater
+
+_update = updater.latest_local_update()
+if _update is not None:
+    sys.path.insert(0, str(_update))
+
+from app_lite import main
+
+if __name__ == "__main__":
+    main()

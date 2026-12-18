@@ -15,7 +15,7 @@ for pkg in ("onnxruntime", "pypdfium2"):
         pass
 
 a = Analysis(
-    ["app_lite.py"],
+    ["launcher.py"],
     pathex=[],
     binaries=binaries,
     datas=datas,

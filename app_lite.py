@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from core_lite import APP_NAME_AR, VERSION, Organiser, ScanConfig, undo_last
+import updater
 
 BG = "#0f172a"
 CARD = "#1e293b"
@@ -30,7 +31,28 @@ class App(tk.Tk):
         self.organiser: Organiser | None = None
         self._build()
         self.after(120, self._poll)
+        self.after(1500, self._check_update)
         self._log("جاهز. اختر فولدر الملفات ودوس ابدأ. النسخة الخفيفة: نفس التصنيف بحجم أصغر بكتير.")
+
+    def _check_update(self):
+        def work():
+            info = updater.fetch_latest()
+            if info and updater.is_newer(info.get("version", ""), VERSION):
+                self.events.put(("update", info))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _offer_update(self, info):
+        if messagebox.askyesno(
+                APP_NAME_AR,
+                f"فيه تحديث صغير جاهز (نسخة {info['version']}، حجمه حوالي "
+                f"{info.get('size_kb', '?')} كيلوبايت بس، مش البرنامج كله).\n"
+                "ننزّله ونعيد تشغيل البرنامج؟"):
+            try:
+                updater.download_and_install(info)
+            except Exception as exc:
+                messagebox.showerror(APP_NAME_AR, f"التحديث فشل: {exc}")
+                return
+            updater.restart()
 
     # ------------------------------------------------------------- helpers
     def _label(self, parent, text, size=11, color=FG, bold=False):
@@ -178,9 +200,12 @@ class App(tk.Tk):
                     self._finished(payload)
                 elif kind == "failed":
                     self._failed(payload)
+                elif kind == "update":
+                    self._offer_update(payload)
         except queue.Empty:
             pass
         self.after(120, self._poll)
+        self.after(1500, self._check_update)
 
     def _pick_input(self):
         folder = filedialog.askdirectory(title="اختر فولدر الملفات")
