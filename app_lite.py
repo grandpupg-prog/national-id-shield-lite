@@ -9,7 +9,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from core_lite import APP_NAME_AR, VERSION, Organiser, ScanConfig, undo_last
+from core_lite import (APP_NAME_AR, FOLDER_CLEAN, FOLDER_CONFIRMED,
+                       FOLDER_PROBABLE, VERSION, Organiser, ScanConfig,
+                       undo_last)
 import updater
 
 BG = "#0f172a"
@@ -172,6 +174,8 @@ class App(tk.Tk):
                      bg=CARD).pack(side="right", padx=4)
         self._button(buttons, "↩ تراجع عن آخر نقل", self._undo,
                      bg=CARD).pack(side="right", padx=4)
+        self._button(buttons, "🔍 مراجعة المشكوك فيه", self._review,
+                     bg="#b45309").pack(side="right", padx=4)
 
         self.bar = ttk.Progressbar(self, mode="determinate")
         self.bar.pack(fill="x", **pad)
@@ -307,6 +311,113 @@ class App(tk.Tk):
         restored = undo_last(config.output_dir, log=self._log)
         messagebox.showinfo(APP_NAME_AR,
                             f"تمت إعادة {restored} ملف لمكانه الأصلي.")
+
+    def _review(self):
+        config = self._config()
+        if config is None:
+            return
+        ReviewWindow(self, config.output_dir)
+
+
+class ReviewWindow(tk.Toplevel):
+    """Quick review: decide each probable file with one click."""
+
+    def __init__(self, parent, output_dir: Path):
+        super().__init__(parent)
+        self.output_dir = output_dir
+        self.title("مراجعة الملفات المشكوك فيها")
+        self.geometry("760x460")
+        self.configure(bg=BG)
+        self.info = self._load_report()
+        folder = output_dir / FOLDER_PROBABLE
+        self.files = sorted(
+            [f for f in folder.rglob("*") if f.is_file()
+             and f.suffix.lower() != ".txt"]) if folder.exists() else []
+        self.index = 0
+        self.decided = 0
+        self.head = tk.Label(self, bg=BG, fg=FG, font=("Segoe UI", 13, "bold"),
+                             justify="right", anchor="e")
+        self.head.pack(fill="x", padx=16, pady=(16, 4))
+        self.detail = tk.Label(self, bg=BG, fg=MUTED, font=("Segoe UI", 11),
+                               justify="right", anchor="e", wraplength=720)
+        self.detail.pack(fill="x", padx=16, pady=4)
+        row = tk.Frame(self, bg=BG)
+        row.pack(fill="x", padx=16, pady=16)
+        for text, cmd, color in [
+                ("🔴 فيه رقم قومي", lambda: self._decide(FOLDER_CONFIRMED), DANGER),
+                ("🟢 نظيف", lambda: self._decide(FOLDER_CLEAN), "#16a34a"),
+                ("⏭️ تخطي", self._skip, CARD),
+                ("📂 فتح الملف", self._open, ACCENT)]:
+            tk.Button(row, text=text, command=cmd, bg=color, fg="white",
+                      font=("Segoe UI", 12, "bold"), relief="flat",
+                      padx=14, pady=8, cursor="hand2").pack(side="right", padx=4)
+        self._show()
+
+    def _load_report(self):
+        info = {}
+        report = self.output_dir / "report.csv"
+        if report.exists():
+            import csv
+            try:
+                with open(report, encoding="utf-8-sig", newline="") as fh:
+                    for row in csv.DictReader(fh):
+                        dest = row.get("الوجهة", "")
+                        if dest:
+                            info[Path(dest).name] = (
+                                row.get("الرقم (مخفي)", ""), row.get("الثقة", ""),
+                                row.get("الأسباب", ""))
+            except Exception:
+                pass
+        return info
+
+    def _current(self):
+        return self.files[self.index] if self.index < len(self.files) else None
+
+    def _show(self):
+        current = self._current()
+        if current is None:
+            self.head.configure(text="خلصت المراجعة 🎉")
+            self.detail.configure(
+                text=f"حسمت {self.decided} ملف. اللي اتخطى لسه في فولدر المراجعة.")
+            return
+        masked, score, reasons = self.info.get(current.name, ("", "", ""))
+        self.head.configure(
+            text=f"ملف {self.index + 1} من {len(self.files)}: {current.name}")
+        extra = f"الرقم المشكوك فيه: {masked} (ثقة {score}٪)\n{reasons}" if masked else ""
+        self.detail.configure(text=extra or "افتح الملف وشوفه بنفسك، وبعدين احسمه.")
+
+    def _decide(self, folder_name):
+        current = self._current()
+        if current is None:
+            return
+        import shutil
+        rel = current.relative_to(self.output_dir / FOLDER_PROBABLE)
+        dest = self.output_dir / folder_name / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            dest = dest.with_name(dest.stem + " (مراجعة)" + dest.suffix)
+        shutil.move(str(current), str(dest))
+        txt = current.with_suffix(".txt")
+        if txt.exists():
+            shutil.move(str(txt), str(dest.with_suffix(".txt")))
+        self.decided += 1
+        self.index += 1
+        self._show()
+
+    def _skip(self):
+        self.index += 1
+        self._show()
+
+    def _open(self):
+        current = self._current()
+        if current is None:
+            return
+        if sys.platform.startswith("win"):
+            os.startfile(current)  # noqa: S606
+        elif sys.platform == "darwin":
+            os.system(f'open "{current}"')
+        else:
+            os.system(f'xdg-open "{current}"')
 
 
 def main():

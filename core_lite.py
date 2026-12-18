@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.1.0-lite"
+VERSION = "1.2.0-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -370,6 +370,7 @@ def scan_file(path: Path, ocr: OcrEngine, deep: bool = False,
 FOLDER_CONFIRMED = "01_فيه_رقم_قومي_مؤكد"
 FOLDER_PROBABLE = "02_محتاج_مراجعة"
 FOLDER_CLEAN = "03_نظيف"
+FOLDER_ERROR = "04_أخطاء"
 
 
 @dataclass
@@ -437,7 +438,8 @@ class Organiser:
     def _destination(self, src: Path, status: str) -> Path:
         folder = {"confirmed": FOLDER_CONFIRMED,
                   "probable": FOLDER_PROBABLE,
-                  "clean": FOLDER_CLEAN}[status]
+                  "clean": FOLDER_CLEAN,
+                  "error": FOLDER_ERROR}[status]
         try:
             rel = src.resolve().relative_to(self.cfg.input_dir.resolve())
         except ValueError:
@@ -454,8 +456,6 @@ class Organiser:
 
     def _place(self, result: FileResult, manifest: list):
         status = result.status
-        if status == "error":
-            return
         if self.cfg.mode == "report_only":
             self._extract_txt(result, None)
             return
@@ -494,6 +494,35 @@ class Organiser:
         self.log(f"🧪 تجريبي: اتكتب {txt_path.name} فيه "
                  f"{len(result.verdicts)} رقم — خلي بالك، فيه الأرقام كاملة.")
 
+    def _write_summary(self, elapsed, total, slowest, error_files):
+        lines = [
+            "ملخص الفحص — عازل الأرقام القومية (الخفيفة)",
+            f"التاريخ: {time.strftime('%Y-%m-%d %H:%M')}",
+            f"فولدر الملفات: {self.cfg.input_dir}",
+            f"إجمالي الملفات: {total}",
+            f"المدة: {elapsed/60:.1f} دقيقة",
+            "",
+            f"🔴 فيه رقم قومي مؤكد: {self.counts['confirmed']}",
+            f"🟡 محتاج مراجعة: {self.counts['probable']}",
+            f"🟢 نظيف: {self.counts['clean']}",
+            f"⚠️ أخطاء (اتنقلت لفولدر {FOLDER_ERROR}): {self.counts['error']}",
+            f"⏭️ تم تخطيه (مفحوص قبل كده): {self.counts['skipped']}",
+        ]
+        if slowest:
+            lines += ["", "أبطأ ملفات:"]
+            for secs, name in sorted(slowest, reverse=True)[:5]:
+                lines.append(f"- {name}: {secs:.0f} ثانية")
+        if error_files:
+            lines += ["", "ملفات فيها أخطاء:"]
+            for name, err in error_files:
+                lines.append(f"- {name}: {err}")
+        try:
+            self.cfg.output_dir.mkdir(parents=True, exist_ok=True)
+            (self.cfg.output_dir / "ملخص_الفحص.txt").write_text(
+                "\n".join(lines) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
     # -- main run ------------------------------------------------------
     def run(self) -> dict:
         files = self.discover()
@@ -509,6 +538,8 @@ class Organiser:
             writer.writerow(["الملف", "الحالة", "الرقم (مخفي)", "الثقة",
                              "الأسباب", "صفحات مفحوصة", "الوجهة", "خطأ"])
         started = time.time()
+        slowest: list = []
+        error_files: list = []
         try:
             for idx, path in enumerate(files, 1):
                 if self.stop_requested:
@@ -521,6 +552,7 @@ class Organiser:
                 if seen and self.cfg.mode != "report_only":
                     self.counts["skipped"] += 1
                     continue
+                file_started = time.time()
                 try:
                     result = scan_file(path, self.ocr, deep=self.cfg.deep,
                                        should_stop=lambda: self.stop_requested)
@@ -530,6 +562,9 @@ class Organiser:
                                         error=f"{type(exc).__name__}: {exc}")
                     self.log(f"⚠️ تخطيت ملف بسبب خطأ: {path.name} ({exc})")
                 self.counts[result.status] = self.counts.get(result.status, 0) + 1
+                slowest.append((time.time() - file_started, path.name))
+                if result.status == "error":
+                    error_files.append((path.name, result.error))
                 best = result.best
                 writer.writerow([
                     str(path),
@@ -566,6 +601,7 @@ class Organiser:
                     json.dumps({"created": stamp, "moves": manifest},
                                ensure_ascii=False, indent=2), encoding="utf-8")
         elapsed = time.time() - started
+        self._write_summary(elapsed, total, slowest, error_files)
         self.log(f"انتهى الفحص في {elapsed/60:.1f} دقيقة: "
                  f"مؤكد {self.counts['confirmed']}، مراجعة {self.counts['probable']}، "
                  f"نظيف {self.counts['clean']}، أخطاء {self.counts['error']}، "
