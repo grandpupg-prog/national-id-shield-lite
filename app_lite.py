@@ -58,7 +58,21 @@ class App(tk.Tk):
             except Exception as exc:
                 messagebox.showerror(APP_NAME_AR, f"التحديث فشل: {exc}")
                 return
-            updater.restart()
+            self._restart_after_update()
+
+    @staticmethod
+    def _restart_after_update():
+        # Restart logic lives here, not in updater.py: the EXE launcher
+        # imports the bundled updater before the update folder is on
+        # sys.path, so an updated updater.py never actually loads.
+        # app_lite.py does load from the update folder, so this runs.
+        # Clear PyInstaller onefile markers so the new process extracts
+        # its own temp folder instead of reusing (and losing) this one's.
+        import subprocess
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("_MEIPASS", "_PYI"))}
+        subprocess.Popen([sys.executable] + sys.argv[1:], env=env)
+        os._exit(0)
 
     # ------------------------------------------------------------- helpers
     def _label(self, parent, text, size=11, color=FG, bold=False):

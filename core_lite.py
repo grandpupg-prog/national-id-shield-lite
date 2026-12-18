@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.3.1-lite"
+VERSION = "1.3.3-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -293,7 +293,8 @@ def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
 
 
 def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
-             should_stop: Optional[Callable[[], bool]] = None) -> FileResult:
+             should_stop: Optional[Callable[[], bool]] = None,
+             log: Optional[Callable[[str], None]] = None) -> FileResult:
     """Lite PDF scan: pypdf for the text layer, PDFium to render pages."""
     result = FileResult(path=path, method="نص + OCR")
     # 1) text layer (fast, exact)
@@ -321,8 +322,13 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
     import pypdfium2 as pdfium
     from PIL import Image
     pdf = pdfium.PdfDocument(path.read_bytes())  # bytes: PDFium mishandles Arabic filenames on Windows
+    total_pages = len(pdf)
+    if log and total_pages > 30:
+        log(f"   📖 ملف كبير: {total_pages} صفحة، هياخد وقت شوية…")
     try:
-        for i in range(len(pdf)):
+        for i in range(total_pages):
+            if log and total_pages > 30 and i and i % 10 == 0:
+                log(f"   … وصلت صفحة {i} من {total_pages}")
             if should_stop and should_stop():
                 break
             result.pages_checked += 1
@@ -356,10 +362,11 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
 
 
 def scan_file(path: Path, ocr: OcrEngine, deep: bool = False,
-              should_stop: Optional[Callable[[], bool]] = None) -> FileResult:
+              should_stop: Optional[Callable[[], bool]] = None,
+              log: Optional[Callable[[str], None]] = None) -> FileResult:
     try:
         if path.suffix.lower() in PDF_EXTS:
-            return scan_pdf(path, ocr, deep=deep, should_stop=should_stop)
+            return scan_pdf(path, ocr, deep=deep, should_stop=should_stop, log=log)
         return scan_image(path, ocr, deep=deep)
     except Exception as exc:  # corrupt file, unsupported image, ...
         return FileResult(path=path, status="error", error=str(exc)[:300])
@@ -582,7 +589,8 @@ class Organiser:
                         self.log(f"♻️ ملف مكرر، خد نتيجة النسخة الأولى "
                                  f"من غير فحص: {path.name}")
                     else:
-                        result = scan_file(path, self.ocr, deep=self.cfg.deep,
+                        self.log(f"[{idx}/{total}] جاري فحص: {path.name}")
+                        result = scan_file(path, self.ocr, deep=self.cfg.deep, log=self.log,
                                            should_stop=lambda: self.stop_requested)
                         if (result.status == "probable"
                                 and self.cfg.auto_deep_review
