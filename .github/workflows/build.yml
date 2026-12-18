@@ -1,0 +1,34 @@
+name: Build Windows EXE Lite
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+      - name: Download OCR models (bundled into the EXE)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force models | Out-Null
+          Invoke-WebRequest "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx" -OutFile models/det.onnx
+          Invoke-WebRequest "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile.onnx" -OutFile models/arabic_rec.onnx
+      - name: Restore binary assets
+        run: python tools/restore_assets.py
+      - name: Build EXE
+        run: python -m PyInstaller --noconfirm NationalIdShieldLite.spec
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NationalIdShieldLite-Windows
+          path: dist/NationalIdShieldLite.exe
