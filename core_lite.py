@@ -1,0 +1,592 @@
+"""National ID Shield core engine.
+
+Finds Egyptian national ID numbers (الرقم القومي) inside PDFs and images,
+using a local AI OCR engine (RapidOCR / PP-OCRv5 Arabic, ONNX) plus strict
+structural validation of the 14-digit number, then isolates matching files
+into separate folders.
+
+Everything runs locally. No file and no ID number ever leaves the machine.
+Reports only ever contain masked numbers.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+APP_NAME = "National ID Shield Lite"
+APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
+VERSION = "1.0.0-lite"
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
+PDF_EXTS = {".pdf"}
+SUPPORTED_EXTS = IMAGE_EXTS | PDF_EXTS
+
+# Governorate codes used in digits 8-9 of the Egyptian national ID.
+GOVERNORATES = {
+    "01": "القاهرة", "02": "الإسكندرية", "03": "بورسعيد", "04": "السويس",
+    "11": "دمياط", "12": "الدقهلية", "13": "الشرقية", "14": "القليوبية",
+    "15": "كفر الشيخ", "16": "الغربية", "17": "المنوفية", "18": "البحيرة",
+    "19": "الإسماعيلية", "21": "الجيزة", "22": "بني سويف", "23": "الفيوم",
+    "24": "المنيا", "25": "أسيوط", "26": "سوهاج", "27": "قنا", "28": "أسوان",
+    "29": "الأقصر", "31": "البحر الأحمر", "32": "الوادي الجديد",
+    "33": "مطروح", "34": "شمال سيناء", "35": "جنوب سيناء",
+    "88": "خارج الجمهورية",
+}
+
+KEYWORDS = (
+    "الرقم القومي", "رقم قومي", "رقمه القومي", "رقمها القومي",
+    "بطاقة الرقم", "بطاقه الرقم", "national id", "nationalid",
+    "national number", "الرقمالقومي",
+)
+
+_DIGIT_MAP = {}
+for i in range(10):
+    _DIGIT_MAP[chr(0x0660 + i)] = str(i)  # Arabic-Indic ٠١٢٣٤٥٦٧٨٩
+    _DIGIT_MAP[chr(0x06F0 + i)] = str(i)  # Eastern Arabic ۰۱۲۳۴۵۶۷۸۹
+
+# Characters OCR commonly confuses with digits, fixed only inside
+# digit-heavy tokens so normal words are never mangled.
+_OCR_FIX = {"O": "0", "o": "0", "Q": "0", "l": "1", "I": "1", "|": "1",
+            "S": "5", "B": "8", "Z": "2"}
+
+
+def normalize_digits(text: str) -> str:
+    return "".join(_DIGIT_MAP.get(ch, ch) for ch in text or "")
+
+
+def mask_id(digits: str) -> str:
+    if len(digits) < 6:
+        return "***"
+    return f"{digits[:3]}********{digits[-2:]}"
+
+
+def checksum_ok(digits: str) -> bool:
+    """Community reverse-engineered check digit (unofficial).
+
+    Used only as a confidence bonus, never as a hard rejection.
+    """
+    if len(digits) != 14 or not digits.isdigit():
+        return False
+    weights = [2, 7, 6, 5, 4, 3, 2, 7, 6, 5, 4, 3, 2]
+    total = sum(int(d) * w for d, w in zip(digits[:13], weights))
+    check = 11 - (total % 11)
+    if check in (10, 11):
+        check = 0
+    return check == int(digits[13])
+
+
+@dataclass
+class IdVerdict:
+    digits: str
+    status: str            # "confirmed" | "probable"
+    score: int             # 0..100
+    reasons: list = field(default_factory=list)
+
+    @property
+    def masked(self) -> str:
+        return mask_id(self.digits)
+
+
+def validate_id(digits: str) -> Optional[IdVerdict]:
+    """Structural validation of a 14-digit candidate.
+
+    Returns a verdict for confirmed/probable IDs, or None when the
+    candidate cannot plausibly be an Egyptian national ID.
+    """
+    if len(digits) != 14 or not digits.isdigit():
+        return None
+    if digits[0] not in "23":
+        return None
+    if len(set(digits)) == 1:
+        return None
+    century = 1900 if digits[0] == "2" else 2000
+    yy, mm, dd = int(digits[1:3]), int(digits[3:5]), int(digits[5:7])
+    gov = digits[7:9]
+    reasons, score = [], 0
+    try:
+        born = date(century + yy, mm, dd)
+        if born > date.today():
+            return None
+        if (date.today() - born).days > 115 * 365:
+            return None
+        score += 45
+        reasons.append(f"تاريخ ميلاد صحيح {born.isoformat()}")
+    except ValueError:
+        # One OCR digit error in the date is plausible; keep as probable
+        # only when month/day are close to sane.
+        if not (1 <= mm <= 19 and 1 <= dd <= 39):
+            return None
+        score += 15
+        reasons.append("تاريخ ميلاد قريب من الصحيح (احتمال خطأ قراءة)")
+    if gov in GOVERNORATES:
+        score += 30
+        reasons.append(f"كود محافظة صحيح ({GOVERNORATES[gov]})")
+    else:
+        score += 5
+        reasons.append(f"كود محافظة غير معروف ({gov})")
+    if digits[9:13] != "0000":
+        score += 10
+    if checksum_ok(digits):
+        score += 15
+        reasons.append("رقم التحقق مطابق")
+    status = "confirmed" if score >= 85 else "probable" if score >= 55 else None
+    if status is None:
+        return None
+    return IdVerdict(digits=digits, status=status, score=min(score, 100),
+                     reasons=reasons)
+
+
+_TOKEN_RE = re.compile(r"[0-9٠-٩۰-۹OoQlI|SBZ][0-9٠-٩۰-۹OoQlI|SBZ\s\-./]{11,}[0-9٠-٩۰-۹OoQlI|SBZ]")
+
+
+def _clean_token(token: str) -> str:
+    token = normalize_digits(token)
+    out = []
+    for ch in token:
+        if ch.isdigit():
+            out.append(ch)
+        elif ch in _OCR_FIX:
+            out.append(_OCR_FIX[ch])
+    return "".join(out)
+
+
+def find_ids_in_text(text: str) -> list[IdVerdict]:
+    """Find national ID candidates in a block of text (best first)."""
+    if not text:
+        return []
+    text = normalize_digits(text)
+    lowered = text.lower()
+    has_keyword = any(k in lowered for k in KEYWORDS)
+    found: dict[str, IdVerdict] = {}
+
+    def consider(digits: str, bonus: int, why: str):
+        verdict = validate_id(digits)
+        if verdict is None:
+            return
+        verdict.score = min(100, verdict.score + bonus)
+        if verdict.score >= 85:
+            verdict.status = "confirmed"
+        if why:
+            verdict.reasons.append(why)
+        old = found.get(digits)
+        if old is None or verdict.score > old.score:
+            found[digits] = verdict
+
+    for match in _TOKEN_RE.finditer(text):
+        digits = _clean_token(match.group(0))
+        if len(digits) < 13:
+            continue
+        bonus = 8 if has_keyword else 0
+        why = "بجوار كلمة الرقم القومي" if has_keyword else ""
+        if len(digits) == 14:
+            consider(digits, bonus, why)
+            consider(digits[::-1], bonus - 6, "مقروء بالعكس (اتجاه عربي)")
+        elif len(digits) > 14:
+            # Longer digit strings are usually two student codes / numbers
+            # glued together by OCR or table layout. A 14-digit window inside
+            # them is only trusted as confirmed when the check digit matches
+            # AND an ID keyword is nearby; otherwise it stays "probable".
+            for i in range(len(digits) - 13):
+                window = digits[i:i + 14]
+                v = validate_id(window)
+                if v is None:
+                    continue
+                if checksum_ok(window) and has_keyword:
+                    consider(window, bonus, why)
+                else:
+                    v.status = "probable"
+                    v.score = min(v.score, 75)
+                    v.reasons.append("جزء من سلسلة أرقام أطول (احتمال أكواد ملزقة)")
+                    old_v = found.get(window)
+                    if old_v is None or v.score > old_v.score:
+                        found[window] = v
+        else:  # 13 digits: one digit probably dropped by OCR
+            if digits[0] in "23":
+                probe = digits + "0"
+                v = validate_id(probe)
+                if v is not None and v.score >= 70:
+                    v.digits = digits
+                    v.status = "probable"
+                    v.score = min(v.score, 80)
+                    v.reasons.append("١٣ رقم فقط (رقم سقط في القراءة غالباً)")
+                    if digits not in found:
+                        found[digits] = v
+    return sorted(found.values(), key=lambda v: -v.score)
+
+
+# ---------------------------------------------------------------- OCR engine
+# Lite build: direct ONNX pipeline (see lite_ocr.py), no OpenCV/RapidOCR/Qt.
+from lite_ocr import LiteOcrEngine as OcrEngine  # noqa: E402
+
+
+# ------------------------------------------------------------------- scanning
+
+@dataclass
+class FileResult:
+    path: Path
+    status: str = "clean"      # confirmed | probable | clean | error
+    verdicts: list = field(default_factory=list)
+    pages_checked: int = 0
+    method: str = ""
+    error: str = ""
+    destination: Optional[Path] = None
+
+    @property
+    def best(self) -> Optional[IdVerdict]:
+        return self.verdicts[0] if self.verdicts else None
+
+
+def _merge(result: FileResult, verdicts: Iterable[IdVerdict]):
+    by_digits = {v.digits: v for v in result.verdicts}
+    for v in verdicts:
+        old = by_digits.get(v.digits)
+        if old is None or v.score > old.score:
+            by_digits[v.digits] = v
+    result.verdicts = sorted(by_digits.values(), key=lambda v: -v.score)
+    if result.verdicts:
+        result.status = result.verdicts[0].status
+
+
+def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
+    from PIL import Image, ImageOps
+    result = FileResult(path=path, method="OCR")
+    with Image.open(path) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        # Very large photos are downscaled; tiny ones upscaled for OCR.
+        w, h = img.size
+        longest = max(w, h)
+        if longest > 2600:
+            scale = 2600 / longest
+            img = img.resize((int(w * scale), int(h * scale)))
+        elif longest < 900:
+            scale = 1400 / max(longest, 1)
+            img = img.resize((int(w * scale), int(h * scale)))
+        text = ocr.read_image(img)
+        result.pages_checked = 1
+        _merge(result, find_ids_in_text(text))
+        # Extra rotation passes when nothing confirmed was found and the
+        # first pass looked weak (few lines) or deep mode is on.
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        weak = len(lines) < 3
+        looks_upright = (len(lines) >= 4 and len(text) >= 80
+                         and not any(len(tok) >= 10 for tok in text.split()))
+        if result.status != "confirmed" and (deep or not looks_upright):
+            _merge(result, find_ids_in_text(
+                ocr.read_image(img.rotate(180, expand=True))))
+        if result.status != "confirmed" and (deep or not looks_upright):
+            for angle in (90, 270):
+                rotated = img.rotate(angle, expand=True)
+                _merge(result, find_ids_in_text(ocr.read_image(rotated)))
+                if result.status == "confirmed":
+                    break
+    return result
+
+
+def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
+             should_stop: Optional[Callable[[], bool]] = None) -> FileResult:
+    """Lite PDF scan: pypdf for the text layer, PDFium to render pages."""
+    result = FileResult(path=path, method="نص + OCR")
+    # 1) text layer (fast, exact)
+    page_texts: list[str] = []
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(str(path))
+        if reader.is_encrypted:
+            try:
+                reader.decrypt("")
+            except Exception:
+                result.status = "error"
+                result.error = "الملف محمي بكلمة مرور"
+                return result
+        for page in reader.pages:
+            page_texts.append(page.extract_text() or "")
+    except Exception:
+        page_texts = []
+    for text in page_texts:
+        _merge(result, find_ids_in_text(text))
+    if result.status == "confirmed" and not deep:
+        result.pages_checked = len(page_texts)
+        return result
+    # 2) render pages and OCR (camera-scanned PDFs)
+    import pypdfium2 as pdfium
+    from PIL import Image
+    pdf = pdfium.PdfDocument(str(path))
+    try:
+        for i in range(len(pdf)):
+            if should_stop and should_stop():
+                break
+            result.pages_checked += 1
+            text = page_texts[i] if i < len(page_texts) else ""
+            if not deep and len(text.strip()) >= 60:
+                # Rich text layer: trust it, skip OCR entirely (huge speedup
+                # on table/list PDFs and avoids OCR gluing student codes).
+                continue
+            page = pdf[i]
+            bitmap = page.render(scale=170 / 72)
+            img = bitmap.to_pil().convert("RGB")
+            ocr_text = ocr.read_image(img)
+            _merge(result, find_ids_in_text(ocr_text))
+            lines = [ln for ln in ocr_text.splitlines() if ln.strip()]
+            looks_upright = (len(lines) >= 4 and len(ocr_text) >= 80
+                             and not any(len(t) >= 10 for t in ocr_text.split()))
+            if result.status != "confirmed" and (deep or not looks_upright):
+                _merge(result, find_ids_in_text(
+                    ocr.read_image(img.rotate(180, expand=True))))
+            if result.status != "confirmed" and (deep or not looks_upright):
+                for angle in (90, 270):
+                    _merge(result, find_ids_in_text(
+                        ocr.read_image(img.rotate(angle, expand=True))))
+                    if result.status == "confirmed":
+                        break
+            if result.status == "confirmed" and not deep:
+                break
+    finally:
+        pdf.close()
+    return result
+
+
+def scan_file(path: Path, ocr: OcrEngine, deep: bool = False,
+              should_stop: Optional[Callable[[], bool]] = None) -> FileResult:
+    try:
+        if path.suffix.lower() in PDF_EXTS:
+            return scan_pdf(path, ocr, deep=deep, should_stop=should_stop)
+        return scan_image(path, ocr, deep=deep)
+    except Exception as exc:  # corrupt file, unsupported image, ...
+        return FileResult(path=path, status="error", error=str(exc)[:300])
+
+
+# ------------------------------------------------------------------ organiser
+
+FOLDER_CONFIRMED = "01_فيه_رقم_قومي_مؤكد"
+FOLDER_PROBABLE = "02_محتاج_مراجعة"
+FOLDER_CLEAN = "03_نظيف"
+
+
+@dataclass
+class ScanConfig:
+    input_dir: Path
+    output_dir: Path
+    mode: str = "move"          # move | copy | report_only
+    move_clean: bool = False
+    deep: bool = False
+    recursive: bool = True
+    file_types: str = "all"     # all | images | pdf
+    extract_txt: bool = False   # EXPERIMENTAL: write extracted IDs to .txt
+
+
+class Organiser:
+    """Scans a folder, isolates files with national IDs, keeps a report,
+    a resume state and an undo manifest."""
+
+    def __init__(self, config: ScanConfig,
+                 log: Optional[Callable[[str], None]] = None,
+                 progress: Optional[Callable[[int, int, FileResult], None]] = None):
+        self.cfg = config
+        self.log = log or (lambda _m: None)
+        self.progress = progress or (lambda _d, _t, _r: None)
+        self.ocr = OcrEngine(log=self.log)
+        self.stop_requested = False
+        self.counts = {"confirmed": 0, "probable": 0, "clean": 0,
+                       "error": 0, "skipped": 0}
+
+    # -- state ---------------------------------------------------------
+    @property
+    def state_path(self) -> Path:
+        return self.cfg.output_dir / "state.db"
+
+    def _db(self) -> sqlite3.Connection:
+        self.cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.state_path)
+        db.execute("""CREATE TABLE IF NOT EXISTS processed(
+            path TEXT, size INTEGER, mtime REAL, status TEXT,
+            PRIMARY KEY(path, size, mtime))""")
+        return db
+
+    # -- discovery -----------------------------------------------------
+    def discover(self) -> list[Path]:
+        root = self.cfg.input_dir
+        out = self.cfg.output_dir.resolve()
+        files = []
+        walker = root.rglob("*") if self.cfg.recursive else root.glob("*")
+        for p in walker:
+            if not p.is_file() or p.suffix.lower() not in SUPPORTED_EXTS:
+                continue
+            if self.cfg.file_types == "images" and p.suffix.lower() not in IMAGE_EXTS:
+                continue
+            if self.cfg.file_types == "pdf" and p.suffix.lower() not in PDF_EXTS:
+                continue
+            try:
+                if out in p.resolve().parents:
+                    continue  # never rescan our own output
+            except OSError:
+                continue
+            files.append(p)
+        return sorted(files)
+
+    # -- moving --------------------------------------------------------
+    def _destination(self, src: Path, status: str) -> Path:
+        folder = {"confirmed": FOLDER_CONFIRMED,
+                  "probable": FOLDER_PROBABLE,
+                  "clean": FOLDER_CLEAN}[status]
+        try:
+            rel = src.resolve().relative_to(self.cfg.input_dir.resolve())
+        except ValueError:
+            rel = Path(src.name)
+        dest = self.cfg.output_dir / folder / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() and dest.resolve() != src.resolve():
+            stem, suffix = dest.stem, dest.suffix
+            n = 2
+            while dest.exists():
+                dest = dest.with_name(f"{stem} ({n}){suffix}")
+                n += 1
+        return dest
+
+    def _place(self, result: FileResult, manifest: list):
+        status = result.status
+        if status == "error":
+            return
+        if self.cfg.mode == "report_only":
+            self._extract_txt(result, None)
+            return
+        if status == "clean" and not self.cfg.move_clean:
+            return
+        dest = self._destination(result.path, status)
+        if dest.resolve() == result.path.resolve():
+            result.destination = dest
+            return
+        if self.cfg.mode == "move":
+            shutil.move(str(result.path), str(dest))
+        else:
+            shutil.copy2(str(result.path), str(dest))
+        result.destination = dest
+        manifest.append({"from": str(result.path), "to": str(dest),
+                         "mode": self.cfg.mode, "status": status})
+        self._extract_txt(result, dest)
+
+    def _extract_txt(self, result: FileResult, dest: Optional[Path]):
+        """EXPERIMENTAL (قسم التجربة): write found ID numbers to a .txt
+        named after the source file, next to the classified copy.
+        Contains FULL numbers — the user explicitly opted in."""
+        if not self.cfg.extract_txt or not result.verdicts:
+            return
+        if dest is not None:
+            txt_path = dest.with_suffix(".txt")
+        else:
+            folder = self.cfg.output_dir / "أرقام_مستخرجة_تجريبي"
+            folder.mkdir(parents=True, exist_ok=True)
+            txt_path = folder / (result.path.stem + ".txt")
+        lines = [f"الملف: {result.path.name}", ""]
+        for v in result.verdicts:
+            label = "مؤكد" if v.status == "confirmed" else "محتاج مراجعة"
+            lines.append(f"{v.digits}\t({label} - ثقة {v.score}٪)")
+        txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.log(f"🧪 تجريبي: اتكتب {txt_path.name} فيه "
+                 f"{len(result.verdicts)} رقم — خلي بالك، فيه الأرقام كاملة.")
+
+    # -- main run ------------------------------------------------------
+    def run(self) -> dict:
+        files = self.discover()
+        total = len(files)
+        self.log(f"تم العثور على {total} ملف PDF/صورة للفحص.")
+        db = self._db()
+        manifest: list = []
+        report_path = self.cfg.output_dir / "report.csv"
+        new_report = not report_path.exists()
+        report = open(report_path, "a", newline="", encoding="utf-8-sig")
+        writer = csv.writer(report)
+        if new_report:
+            writer.writerow(["الملف", "الحالة", "الرقم (مخفي)", "الثقة",
+                             "الأسباب", "صفحات مفحوصة", "الوجهة", "خطأ"])
+        started = time.time()
+        try:
+            for idx, path in enumerate(files, 1):
+                if self.stop_requested:
+                    self.log("تم الإيقاف بناءً على طلبك. يمكنك الاستكمال لاحقاً.")
+                    break
+                stat = path.stat()
+                seen = db.execute(
+                    "SELECT status FROM processed WHERE path=? AND size=? AND mtime=?",
+                    (str(path), stat.st_size, stat.st_mtime)).fetchone()
+                if seen and self.cfg.mode != "report_only":
+                    self.counts["skipped"] += 1
+                    continue
+                result = scan_file(path, self.ocr, deep=self.cfg.deep,
+                                   should_stop=lambda: self.stop_requested)
+                self._place(result, manifest)
+                self.counts[result.status] = self.counts.get(result.status, 0) + 1
+                best = result.best
+                writer.writerow([
+                    str(path),
+                    {"confirmed": "فيه رقم قومي مؤكد",
+                     "probable": "محتاج مراجعة",
+                     "clean": "نظيف", "error": "خطأ"}[result.status],
+                    best.masked if best else "",
+                    best.score if best else "",
+                    "؛ ".join(best.reasons) if best else "",
+                    result.pages_checked,
+                    str(result.destination or ""),
+                    result.error,
+                ])
+                report.flush()
+                db.execute("INSERT OR REPLACE INTO processed VALUES (?,?,?,?)",
+                           (str(path), stat.st_size, stat.st_mtime, result.status))
+                db.commit()
+                label = {"confirmed": "🔴 رقم قومي مؤكد",
+                         "probable": "🟡 محتاج مراجعة",
+                         "clean": "🟢 نظيف", "error": "⚠️ خطأ"}[result.status]
+                extra = f" {best.masked} (ثقة {best.score}٪)" if best else ""
+                self.log(f"[{idx}/{total}] {label}: {path.name}{extra}")
+                self.progress(idx, total, result)
+        finally:
+            report.close()
+            db.close()
+            if manifest:
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                undo_path = self.cfg.output_dir / f"undo-{stamp}.json"
+                undo_path.write_text(json.dumps(
+                    {"created": stamp, "moves": manifest},
+                    ensure_ascii=False, indent=2), encoding="utf-8")
+                (self.cfg.output_dir / "undo-latest.json").write_text(
+                    json.dumps({"created": stamp, "moves": manifest},
+                               ensure_ascii=False, indent=2), encoding="utf-8")
+        elapsed = time.time() - started
+        self.log(f"انتهى الفحص في {elapsed/60:.1f} دقيقة: "
+                 f"مؤكد {self.counts['confirmed']}، مراجعة {self.counts['probable']}، "
+                 f"نظيف {self.counts['clean']}، أخطاء {self.counts['error']}، "
+                 f"تم تخطيه (مفحوص قبل كده) {self.counts['skipped']}.")
+        return self.counts
+
+
+def undo_last(output_dir: Path, log: Optional[Callable[[str], None]] = None) -> int:
+    """Move files from the latest run back to their original places."""
+    log = log or (lambda _m: None)
+    manifest_path = output_dir / "undo-latest.json"
+    if not manifest_path.exists():
+        log("لا يوجد سجل تراجع.")
+        return 0
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    restored = 0
+    for move in reversed(data.get("moves", [])):
+        src, dst = Path(move["to"]), Path(move["from"])
+        if not src.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if move.get("mode") == "copy":
+            src.unlink(missing_ok=True)
+        elif not dst.exists():
+            shutil.move(str(src), str(dst))
+        restored += 1
+    manifest_path.unlink(missing_ok=True)
+    log(f"تمت إعادة {restored} ملف لمكانه الأصلي.")
+    return restored

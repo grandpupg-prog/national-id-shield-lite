@@ -1,0 +1,5 @@
+onnxruntime>=1.17
+numpy>=1.26
+Pillow>=10.0
+pypdfium2>=4.30
+pypdf>=4.0

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+build/
+dist/
+models/*.onnx
+assets/*.png
+assets/*.ico
+state.db
+report.csv
+undo*.json
+_تصنيف_الأرقام_القومية/
