@@ -56,8 +56,8 @@ class LiteOcrEngine:
     def _detect_boxes(self, img: Image.Image):
         w, h = img.size
         longest = max(w, h)
-        if longest > 1280:
-            scale = 1280 / longest
+        if longest > 1920:
+            scale = 1920 / longest
         elif longest < 900:
             scale = 1200 / max(longest, 1)
         else:

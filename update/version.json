@@ -1,6 +1,6 @@
 {
-  "version": "1.3.9-lite",
-  "sha256": "71394b53cb59d3449f8e86a6e4c11c48c3da35f3df4d6bf6a6df80198cdc71ce",
-  "size_kb": 20,
+  "version": "1.4.0-lite",
+  "sha256": "8cd0351e200db9d042d1d91eada92f4ed596c0fc66eae508db2dfb865f2fab81",
+  "size_kb": 21,
   "code_url": "https://raw.githubusercontent.com/grandpupg-prog/national-id-shield-lite/main/update/code.b64"
 }

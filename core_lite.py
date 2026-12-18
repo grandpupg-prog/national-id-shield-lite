@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.3.9-lite"
+VERSION = "1.4.0-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -261,6 +261,33 @@ def _merge(result: FileResult, verdicts: Iterable[IdVerdict], page: int = 0):
         result.status = result.verdicts[0].status
 
 
+def _ocr_and_merge(ocr, img, result: FileResult, page: int = 0) -> str:
+    """OCR one orientation; if it looks like a digit table (especially
+    Arabic-Indic digits ٠١٢٣, which the recogniser often drops a digit
+    from), retry upscaled and inverted and merge everything found.
+    Extracted numbers are normalised to Western digits by find_ids_in_text."""
+    text = ocr.read_image(img)
+    _merge(result, find_ids_in_text(text), page=page)
+    digit_heavy = (any("\u0660" <= ch <= "\u0669" for ch in text)
+                   or any(len(tok) >= 10 for tok in text.split()))
+    if result.status != "confirmed" and digit_heavy:
+        from PIL import Image, ImageOps
+        try:
+            big = img.resize((min(img.width * 2, 3400),
+                              min(img.height * 2, 3400)), Image.LANCZOS)
+            _merge(result, find_ids_in_text(ocr.read_image(big)), page=page)
+        except Exception:
+            pass
+        if result.status != "confirmed":
+            try:
+                _merge(result, find_ids_in_text(
+                    ocr.read_image(ImageOps.invert(img.convert("RGB")))),
+                    page=page)
+            except Exception:
+                pass
+    return text
+
+
 def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
     from PIL import Image, ImageOps
     result = FileResult(path=path, method="OCR")
@@ -275,9 +302,8 @@ def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
         elif longest < 900:
             scale = 1400 / max(longest, 1)
             img = img.resize((int(w * scale), int(h * scale)))
-        text = ocr.read_image(img)
+        text = _ocr_and_merge(ocr, img, result)
         result.pages_checked = 1
-        _merge(result, find_ids_in_text(text))
         # Extra rotation passes when nothing confirmed was found and the
         # first pass looked weak (few lines) or deep mode is on.
         lines = [ln for ln in text.splitlines() if ln.strip()]
@@ -285,12 +311,11 @@ def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
         looks_upright = (len(lines) >= 4 and len(text) >= 80
                          and not any(len(tok) >= 10 for tok in text.split()))
         if result.status != "confirmed" and (deep or not looks_upright):
-            _merge(result, find_ids_in_text(
-                ocr.read_image(img.rotate(180, expand=True))))
+            _ocr_and_merge(ocr, img.rotate(180, expand=True), result)
         if result.status != "confirmed" and (deep or not looks_upright):
             for angle in (90, 270):
                 rotated = img.rotate(angle, expand=True)
-                _merge(result, find_ids_in_text(ocr.read_image(rotated)))
+                _ocr_and_merge(ocr, rotated, result)
                 if result.status == "confirmed":
                     break
     return result
@@ -368,18 +393,17 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
             page = pdf[i]
             bitmap = page.render(scale=170 / 72)
             img = bitmap.to_pil().convert("RGB")
-            ocr_text = ocr.read_image(img)
-            _merge(result, find_ids_in_text(ocr_text), page=i + 1)
+            ocr_text = _ocr_and_merge(ocr, img, result, page=i + 1)
             lines = [ln for ln in ocr_text.splitlines() if ln.strip()]
             looks_upright = (len(lines) >= 4 and len(ocr_text) >= 80
                              and not any(len(t) >= 10 for t in ocr_text.split()))
             if result.status != "confirmed" and (deep or not looks_upright):
-                _merge(result, find_ids_in_text(
-                    ocr.read_image(img.rotate(180, expand=True))), page=i + 1)
+                _ocr_and_merge(ocr, img.rotate(180, expand=True), result,
+                               page=i + 1)
             if result.status != "confirmed" and (deep or not looks_upright):
                 for angle in (90, 270):
-                    _merge(result, find_ids_in_text(
-                        ocr.read_image(img.rotate(angle, expand=True))), page=i + 1)
+                    _ocr_and_merge(ocr, img.rotate(angle, expand=True),
+                                   result, page=i + 1)
                     if result.status == "confirmed":
                         break
             if result.status == "confirmed" and not deep:
