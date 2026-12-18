@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.3.4-lite"
+VERSION = "1.3.5-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -401,7 +401,7 @@ class ScanConfig:
     file_types: str = "all"     # all | images | pdf
     extract_txt: bool = False   # EXPERIMENTAL: write extracted IDs to .txt
     quiet: bool = False         # limit OCR threads (fans stay quiet)
-    auto_deep_review: bool = True  # deep-recheck probable files before placing
+    auto_deep_review: bool = False  # deep-recheck probable files before placing
 
 
 class Organiser:
