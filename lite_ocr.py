@@ -25,11 +25,13 @@ def _models_dir() -> Path:
 
 
 class LiteOcrEngine:
-    def __init__(self, log: Optional[Callable[[str], None]] = None):
+    def __init__(self, log: Optional[Callable[[str], None]] = None,
+                 quiet: bool = False):
         self._det = None
         self._rec = None
         self._chars: list[str] = []
         self._log = log or (lambda _m: None)
+        self._quiet = quiet
 
     def _ensure(self):
         if self._det is not None:
@@ -37,7 +39,8 @@ class LiteOcrEngine:
         self._log("جاري تجهيز محرك القراءة الخفيف...")
         import onnxruntime as ort
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
+        opts.intra_op_num_threads = (2 if self._quiet else
+                                     max(1, (os.cpu_count() or 2) - 1))
         models = _models_dir()
         self._det = ort.InferenceSession(
             str(models / "det.onnx"), sess_options=opts,

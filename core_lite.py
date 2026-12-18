@@ -526,6 +526,18 @@ class Organiser:
         except Exception:
             pass
 
+    @staticmethod
+    def _file_hash(path: Path) -> str:
+        """SHA-256 of file content, for duplicate detection. '' on error."""
+        try:
+            h = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 256), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+        except OSError:
+            return ""
+
     # -- main run ------------------------------------------------------
     def run(self) -> dict:
         files = self.discover()
@@ -557,13 +569,50 @@ class Organiser:
                     continue
                 file_started = time.time()
                 try:
-                    result = scan_file(path, self.ocr, deep=self.cfg.deep,
-                                       should_stop=lambda: self.stop_requested)
+                    digest = self._file_hash(path)
+                    cached = self._hash_cache.get(digest) if digest else None
+                    if cached is not None:
+                        # Same content already scanned this run (duplicate
+                        # under another name): reuse the verdict, skip OCR.
+                        status, verdicts, pages, error = cached
+                        result = FileResult(path=path, status=status,
+                                            verdicts=list(verdicts),
+                                            pages_checked=pages, error=error,
+                                            method="مكرر")
+                        self.log(f"♻️ ملف مكرر، خد نتيجة النسخة الأولى "
+                                 f"من غير فحص: {path.name}")
+                    else:
+                        result = scan_file(path, self.ocr, deep=self.cfg.deep,
+                                           should_stop=lambda: self.stop_requested)
+                        if (result.status == "probable"
+                                and self.cfg.auto_deep_review
+                                and not self.cfg.deep
+                                and not self.stop_requested):
+                            # Deep-recheck only the doubtful file, before it
+                            # reaches the user's review folder.
+                            self.log(f"🔎 إعادة فحص عميق للملف المشكوك فيه: "
+                                     f"{path.name}")
+                            deep_result = scan_file(
+                                path, self.ocr, deep=True,
+                                should_stop=lambda: self.stop_requested)
+                            if deep_result.status != "error":
+                                _merge(result, deep_result.verdicts)
+                                result.pages_checked = max(
+                                    result.pages_checked,
+                                    deep_result.pages_checked)
+                        if digest:
+                            self._hash_cache[digest] = (
+                                result.status, list(result.verdicts),
+                                result.pages_checked, result.error)
                     self._place(result, manifest)
                 except Exception as exc:  # one bad file never kills the scan
                     result = FileResult(path=path, status="error",
                                         error=f"{type(exc).__name__}: {exc}")
                     self.log(f"⚠️ تخطيت ملف بسبب خطأ: {path.name} ({exc})")
+                    try:
+                        self._place(result, manifest)
+                    except Exception:
+                        pass  # still recorded in report/summary below
                 self.counts[result.status] = self.counts.get(result.status, 0) + 1
                 slowest.append((time.time() - file_started, path.name))
                 if result.status == "error":

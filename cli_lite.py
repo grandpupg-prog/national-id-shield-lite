@@ -18,6 +18,8 @@ def main():
                         default="all", help="نوع الملفات: الكل / صور بس / PDF بس")
     parser.add_argument("--deep", action="store_true", help="فحص عميق")
     parser.add_argument("--move-clean", action="store_true")
+    parser.add_argument("--quiet", action="store_true",
+                        help="وضع هادي: حدّد استهلاك المعالج عشان المراوح")
     parser.add_argument("--extract-txt", action="store_true",
                         help="تجريبي: استخراج الأرقام في txt بنفس اسم الملف")
     parser.add_argument("--undo", action="store_true")
@@ -35,7 +37,8 @@ def main():
         output_dir=Path(args.output) if args.output
         else input_dir / "_تصنيف_الأرقام_القومية",
         mode=args.mode, deep=args.deep, move_clean=args.move_clean,
-        file_types=args.types, extract_txt=args.extract_txt)
+        file_types=args.types, extract_txt=args.extract_txt,
+        quiet=args.quiet)
     Organiser(config, log=print).run()
 
 

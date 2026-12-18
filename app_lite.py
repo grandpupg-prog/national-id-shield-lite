@@ -31,6 +31,7 @@ class App(tk.Tk):
         self.configure(bg=BG)
         self.events: queue.Queue = queue.Queue()
         self.organiser: Organiser | None = None
+        self._update_offered = False
         self._build()
         self.after(120, self._poll)
         self.after(1500, self._check_update)
@@ -44,6 +45,9 @@ class App(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def _offer_update(self, info):
+        if self._update_offered:
+            return
+        self._update_offered = True
         if messagebox.askyesno(
                 APP_NAME_AR,
                 f"فيه تحديث صغير جاهز (نسخة {info['version']}، حجمه حوالي "
@@ -144,8 +148,10 @@ class App(tk.Tk):
         checks.pack(fill="x", **pad)
         self.deep_var = tk.BooleanVar(value=False)
         self.clean_var = tk.BooleanVar(value=False)
+        self.quiet_var = tk.BooleanVar(value=False)
         self._check(checks, "فحص عميق (أبطأ وأدق)", self.deep_var).pack(side="right", padx=6)
         self._check(checks, "انقل النظيف كمان لفولدر لوحده", self.clean_var).pack(side="right", padx=6)
+        self._check(checks, "وضع هادي للمراوح 🌙", self.quiet_var).pack(side="right", padx=6)
 
         # ---- قسم التجربة (experimental) ----
         exp = tk.LabelFrame(self, text=" 🧪 قسم التجربة ", bg=WARN_BG, fg="#fbbf24",
@@ -209,7 +215,6 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(120, self._poll)
-        self.after(1500, self._check_update)
 
     def _pick_input(self):
         folder = filedialog.askdirectory(title="اختر فولدر الملفات")
@@ -237,6 +242,7 @@ class App(tk.Tk):
             deep=self.deep_var.get(),
             file_types=self.types_var.get(),
             extract_txt=self.extract_var.get(),
+            quiet=self.quiet_var.get(),
         )
 
     def _start(self):
