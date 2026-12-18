@@ -263,6 +263,17 @@ class App(tk.Tk):
         config = self._config()
         if config is None:
             return
+        if config.input_dir.name.startswith("_تصنيف") or (
+                config.output_dir.parent == config.input_dir
+                and config.input_dir.name in (
+                    "01_فيه_رقم_قومي_مؤكد", "02_محتاج_مراجعة",
+                    "03_نظيف", "04_أخطاء")):
+            messagebox.showwarning(
+                APP_NAME_AR,
+                "خلي بالك: فولدر الملفات اللي اخترته ده فولدر النتيجة نفسه، "
+                "مش فولدر الملفات الأصلية. اختر فولدر الملفات اللي عاوز "
+                "تفحصها (زي فولدر downloads) وجرّب تاني.")
+            return
         if config.mode == "move" and not messagebox.askyesno(
                 APP_NAME_AR,
                 "الملفات اللي فيها رقم قومي هتتنقل لفولدر لوحدها.\n"
