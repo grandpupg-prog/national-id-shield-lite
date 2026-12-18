@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.4.0-lite"
+VERSION = "1.4.1-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -147,7 +147,7 @@ def validate_id(digits: str) -> Optional[IdVerdict]:
                      reasons=reasons)
 
 
-_TOKEN_RE = re.compile(r"[0-9٠-٩۰-۹OoQlI|SBZ][0-9٠-٩۰-۹OoQlI|SBZ\s\-./]{11,}[0-9٠-٩۰-۹OoQlI|SBZ]")
+_TOKEN_RE = re.compile(r"[0-9٠-٩۰-۹OoQlI|SBZ][0-9٠-٩۰-۹OoQlI|SBZ \t\-./]{11,}[0-9٠-٩۰-۹OoQlI|SBZ]")
 
 
 def _clean_token(token: str) -> str:
@@ -190,8 +190,20 @@ def find_ids_in_text(text: str) -> list[IdVerdict]:
         bonus = 8 if has_keyword else 0
         why = "بجوار كلمة الرقم القومي" if has_keyword else ""
         if len(digits) == 14:
-            consider(digits, bonus, why)
-            consider(digits[::-1], bonus - 6, "مقروء بالعكس (اتجاه عربي)")
+            if validate_id(digits) is not None:
+                consider(digits, bonus, why)
+            else:
+                # Only fall back to the reversed reading when the
+                # as-read number cannot be an ID; adding both would put
+                # a wrong reversed number in the extracted .txt.
+                consider(digits[::-1], bonus - 6, "مقروء بالعكس (اتجاه عربي)")
+        elif len(digits) > 14 and len(digits) % 14 == 0 and any(
+                validate_id(digits[i:i + 14]) is not None
+                for i in range(0, len(digits), 14)):
+            # Several complete IDs glued by spaces (a table row/column):
+            # take the exact 14-digit chunks, not shifted windows.
+            for i in range(0, len(digits), 14):
+                consider(digits[i:i + 14], bonus, why)
         elif len(digits) > 14:
             # Longer digit strings are usually two student codes / numbers
             # glued together by OCR or table layout. A 14-digit window inside
@@ -261,7 +273,8 @@ def _merge(result: FileResult, verdicts: Iterable[IdVerdict], page: int = 0):
         result.status = result.verdicts[0].status
 
 
-def _ocr_and_merge(ocr, img, result: FileResult, page: int = 0) -> str:
+def _ocr_and_merge(ocr, img, result: FileResult, page: int = 0,
+                   exhaustive: bool = False) -> str:
     """OCR one orientation; if it looks like a digit table (especially
     Arabic-Indic digits ٠١٢٣, which the recogniser often drops a digit
     from), retry upscaled and inverted and merge everything found.
@@ -270,7 +283,7 @@ def _ocr_and_merge(ocr, img, result: FileResult, page: int = 0) -> str:
     _merge(result, find_ids_in_text(text), page=page)
     digit_heavy = (any("\u0660" <= ch <= "\u0669" for ch in text)
                    or any(len(tok) >= 10 for tok in text.split()))
-    if result.status != "confirmed" and digit_heavy:
+    if digit_heavy and (exhaustive or result.status != "confirmed"):
         from PIL import Image, ImageOps
         try:
             big = img.resize((min(img.width * 2, 3400),
@@ -278,7 +291,7 @@ def _ocr_and_merge(ocr, img, result: FileResult, page: int = 0) -> str:
             _merge(result, find_ids_in_text(ocr.read_image(big)), page=page)
         except Exception:
             pass
-        if result.status != "confirmed":
+        if exhaustive or result.status != "confirmed":
             try:
                 _merge(result, find_ids_in_text(
                     ocr.read_image(ImageOps.invert(img.convert("RGB")))),
@@ -288,7 +301,8 @@ def _ocr_and_merge(ocr, img, result: FileResult, page: int = 0) -> str:
     return text
 
 
-def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
+def scan_image(path: Path, ocr: OcrEngine, deep: bool = False,
+               exhaustive: bool = False) -> FileResult:
     from PIL import Image, ImageOps
     result = FileResult(path=path, method="OCR")
     with Image.open(path) as img:
@@ -302,7 +316,7 @@ def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
         elif longest < 900:
             scale = 1400 / max(longest, 1)
             img = img.resize((int(w * scale), int(h * scale)))
-        text = _ocr_and_merge(ocr, img, result)
+        text = _ocr_and_merge(ocr, img, result, exhaustive=exhaustive)
         result.pages_checked = 1
         # Extra rotation passes when nothing confirmed was found and the
         # first pass looked weak (few lines) or deep mode is on.
@@ -311,11 +325,12 @@ def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
         looks_upright = (len(lines) >= 4 and len(text) >= 80
                          and not any(len(tok) >= 10 for tok in text.split()))
         if result.status != "confirmed" and (deep or not looks_upright):
-            _ocr_and_merge(ocr, img.rotate(180, expand=True), result)
+            _ocr_and_merge(ocr, img.rotate(180, expand=True), result,
+                           exhaustive=exhaustive)
         if result.status != "confirmed" and (deep or not looks_upright):
             for angle in (90, 270):
                 rotated = img.rotate(angle, expand=True)
-                _ocr_and_merge(ocr, rotated, result)
+                _ocr_and_merge(ocr, rotated, result, exhaustive=exhaustive)
                 if result.status == "confirmed":
                     break
     return result
@@ -324,7 +339,8 @@ def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
 def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
              should_stop: Optional[Callable[[], bool]] = None,
              log: Optional[Callable[[str], None]] = None,
-             only_pages: Optional[set] = None) -> FileResult:
+             only_pages: Optional[set] = None,
+             exhaustive: bool = False) -> FileResult:
     """Lite PDF scan: pypdf for the text layer, PDFium to render pages."""
     result = FileResult(path=path, method="نص + OCR")
     # 1) text layer (fast, exact)
@@ -393,20 +409,21 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
             page = pdf[i]
             bitmap = page.render(scale=170 / 72)
             img = bitmap.to_pil().convert("RGB")
-            ocr_text = _ocr_and_merge(ocr, img, result, page=i + 1)
+            ocr_text = _ocr_and_merge(ocr, img, result, page=i + 1,
+                                      exhaustive=exhaustive)
             lines = [ln for ln in ocr_text.splitlines() if ln.strip()]
             looks_upright = (len(lines) >= 4 and len(ocr_text) >= 80
                              and not any(len(t) >= 10 for t in ocr_text.split()))
             if result.status != "confirmed" and (deep or not looks_upright):
                 _ocr_and_merge(ocr, img.rotate(180, expand=True), result,
-                               page=i + 1)
+                               page=i + 1, exhaustive=exhaustive)
             if result.status != "confirmed" and (deep or not looks_upright):
                 for angle in (90, 270):
                     _ocr_and_merge(ocr, img.rotate(angle, expand=True),
-                                   result, page=i + 1)
+                                   result, page=i + 1, exhaustive=exhaustive)
                     if result.status == "confirmed":
                         break
-            if result.status == "confirmed" and not deep:
+            if result.status == "confirmed" and not deep and not exhaustive:
                 break
     finally:
         pdf.close()
@@ -416,12 +433,14 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
 def scan_file(path: Path, ocr: OcrEngine, deep: bool = False,
               should_stop: Optional[Callable[[], bool]] = None,
               log: Optional[Callable[[str], None]] = None,
-              only_pages: Optional[set] = None) -> FileResult:
+              only_pages: Optional[set] = None,
+             exhaustive: bool = False) -> FileResult:
     try:
         if path.suffix.lower() in PDF_EXTS:
             return scan_pdf(path, ocr, deep=deep, should_stop=should_stop,
-                            log=log, only_pages=only_pages)
-        return scan_image(path, ocr, deep=deep)
+                            log=log, only_pages=only_pages,
+                            exhaustive=exhaustive)
+        return scan_image(path, ocr, deep=deep, exhaustive=exhaustive)
     except Exception as exc:  # corrupt file, unsupported image, ...
         return FileResult(path=path, status="error", error=str(exc)[:300])
 
@@ -474,11 +493,13 @@ class Organiser:
         db = sqlite3.connect(self.state_path)
         db.execute("""CREATE TABLE IF NOT EXISTS processed(
             path TEXT, size INTEGER, mtime REAL, status TEXT,
-            deep INTEGER DEFAULT 0,
+            deep INTEGER DEFAULT 0, version TEXT DEFAULT '',
             PRIMARY KEY(path, size, mtime))""")
         cols = {row[1] for row in db.execute("PRAGMA table_info(processed)")}
         if "deep" not in cols:  # state.db from an older version
             db.execute("ALTER TABLE processed ADD COLUMN deep INTEGER DEFAULT 0")
+        if "version" not in cols:
+            db.execute("ALTER TABLE processed ADD COLUMN version TEXT DEFAULT ''")
         return db
 
     # -- discovery -----------------------------------------------------
@@ -564,7 +585,7 @@ class Organiser:
             return
         txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self.log(f"🧪 تجريبي: اتكتب {txt_path.name} فيه "
-                 f"{len(result.verdicts)} رقم — خلي بالك، فيه الأرقام كاملة.")
+                 f"{len(lines)} رقم — خلي بالك، فيه الأرقام كاملة.")
 
     def _write_summary(self, elapsed, total, slowest, error_files):
         lines = [
@@ -631,14 +652,21 @@ class Organiser:
                     break
                 stat = path.stat()
                 seen = db.execute(
-                    "SELECT status, deep FROM processed "
+                    "SELECT status, deep, version FROM processed "
                     "WHERE path=? AND size=? AND mtime=?",
                     (str(path), stat.st_size, stat.st_mtime)).fetchone()
                 seen_deep = bool(seen and seen[1])
+                seen_version = seen[2] if seen else ""
                 # A normal scan never redoes finished files. A DEEP scan
                 # redoes files only ever scanned normally (or by sampling),
                 # otherwise "deep-check the clean ones" would skip them all.
+                # With extraction on, a file scanned by an older version
+                # is rescanned once, otherwise testing an extraction fix
+                # on the same folder would silently skip everything.
+                stale_extract = (self.cfg.extract_txt
+                                 and seen_version != VERSION)
                 if (seen and self.cfg.mode != "report_only"
+                        and not stale_extract
                         and (not self.cfg.deep or seen_deep)):
                     self.counts["skipped"] += 1
                     continue
@@ -660,7 +688,8 @@ class Organiser:
                     else:
                         self.log(f"[{idx}/{total}] جاري فحص: {path.name}")
                         result = scan_file(path, self.ocr, deep=self.cfg.deep, log=self.log,
-                                           should_stop=lambda: self.stop_requested)
+                                           should_stop=lambda: self.stop_requested,
+                                           exhaustive=self.cfg.extract_txt)
                         if (result.status == "probable"
                                 and self.cfg.auto_deep_review
                                 and not self.cfg.deep
@@ -725,9 +754,9 @@ class Organiser:
                 ])
                 report.flush()
                 db.execute(
-                    "INSERT OR REPLACE INTO processed VALUES (?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO processed VALUES (?,?,?,?,?,?)",
                     (str(path), stat.st_size, stat.st_mtime, result.status,
-                     1 if (self.cfg.deep or seen_deep) else 0))
+                     1 if (self.cfg.deep or seen_deep) else 0, VERSION))
                 db.commit()
                 label = {"confirmed": "🔴 رقم قومي مؤكد",
                          "probable": "🟡 محتاج مراجعة",
