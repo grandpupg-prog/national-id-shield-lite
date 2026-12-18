@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.3.3-lite"
+VERSION = "1.3.4-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -91,6 +91,7 @@ class IdVerdict:
     status: str            # "confirmed" | "probable"
     score: int             # 0..100
     reasons: list = field(default_factory=list)
+    page: int = 0          # 1-based PDF page where found (0 = image/text)
 
     @property
     def masked(self) -> str:
@@ -246,9 +247,11 @@ class FileResult:
         return self.verdicts[0] if self.verdicts else None
 
 
-def _merge(result: FileResult, verdicts: Iterable[IdVerdict]):
+def _merge(result: FileResult, verdicts: Iterable[IdVerdict], page: int = 0):
     by_digits = {v.digits: v for v in result.verdicts}
     for v in verdicts:
+        if page and not v.page:
+            v.page = page
         old = by_digits.get(v.digits)
         if old is None or v.score > old.score:
             by_digits[v.digits] = v
@@ -294,7 +297,8 @@ def scan_image(path: Path, ocr: OcrEngine, deep: bool = False) -> FileResult:
 
 def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
              should_stop: Optional[Callable[[], bool]] = None,
-             log: Optional[Callable[[str], None]] = None) -> FileResult:
+             log: Optional[Callable[[str], None]] = None,
+             only_pages: Optional[set] = None) -> FileResult:
     """Lite PDF scan: pypdf for the text layer, PDFium to render pages."""
     result = FileResult(path=path, method="نص + OCR")
     # 1) text layer (fast, exact)
@@ -313,8 +317,10 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
             page_texts.append(page.extract_text() or "")
     except Exception:
         page_texts = []
-    for text in page_texts:
-        _merge(result, find_ids_in_text(text))
+    for i, text in enumerate(page_texts, 1):
+        if only_pages and i not in only_pages:
+            continue
+        _merge(result, find_ids_in_text(text), page=i)
     if result.status == "confirmed" and not deep:
         result.pages_checked = len(page_texts)
         return result
@@ -327,6 +333,8 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
         log(f"   📖 ملف كبير: {total_pages} صفحة، هياخد وقت شوية…")
     try:
         for i in range(total_pages):
+            if only_pages and (i + 1) not in only_pages:
+                continue
             if log and total_pages > 30 and i and i % 10 == 0:
                 log(f"   … وصلت صفحة {i} من {total_pages}")
             if should_stop and should_stop():
@@ -341,17 +349,17 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
             bitmap = page.render(scale=170 / 72)
             img = bitmap.to_pil().convert("RGB")
             ocr_text = ocr.read_image(img)
-            _merge(result, find_ids_in_text(ocr_text))
+            _merge(result, find_ids_in_text(ocr_text), page=i + 1)
             lines = [ln for ln in ocr_text.splitlines() if ln.strip()]
             looks_upright = (len(lines) >= 4 and len(ocr_text) >= 80
                              and not any(len(t) >= 10 for t in ocr_text.split()))
             if result.status != "confirmed" and (deep or not looks_upright):
                 _merge(result, find_ids_in_text(
-                    ocr.read_image(img.rotate(180, expand=True))))
+                    ocr.read_image(img.rotate(180, expand=True))), page=i + 1)
             if result.status != "confirmed" and (deep or not looks_upright):
                 for angle in (90, 270):
                     _merge(result, find_ids_in_text(
-                        ocr.read_image(img.rotate(angle, expand=True))))
+                        ocr.read_image(img.rotate(angle, expand=True))), page=i + 1)
                     if result.status == "confirmed":
                         break
             if result.status == "confirmed" and not deep:
@@ -363,10 +371,12 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
 
 def scan_file(path: Path, ocr: OcrEngine, deep: bool = False,
               should_stop: Optional[Callable[[], bool]] = None,
-              log: Optional[Callable[[str], None]] = None) -> FileResult:
+              log: Optional[Callable[[str], None]] = None,
+              only_pages: Optional[set] = None) -> FileResult:
     try:
         if path.suffix.lower() in PDF_EXTS:
-            return scan_pdf(path, ocr, deep=deep, should_stop=should_stop, log=log)
+            return scan_pdf(path, ocr, deep=deep, should_stop=should_stop,
+                            log=log, only_pages=only_pages)
         return scan_image(path, ocr, deep=deep)
     except Exception as exc:  # corrupt file, unsupported image, ...
         return FileResult(path=path, status="error", error=str(exc)[:300])
@@ -598,11 +608,13 @@ class Organiser:
                                 and not self.stop_requested):
                             # Deep-recheck only the doubtful file, before it
                             # reaches the user's review folder.
-                            self.log(f"🔎 إعادة فحص عميق للملف المشكوك فيه: "
-                                     f"{path.name}")
+                            pages = {v.page for v in result.verdicts if v.page}
+                            self.log(f"🔎 إعادة فحص عميق للصفحات المشكوك فيها "
+                                     f"{sorted(pages) or ''} من: {path.name}")
                             deep_result = scan_file(
                                 path, self.ocr, deep=True,
-                                should_stop=lambda: self.stop_requested)
+                                should_stop=lambda: self.stop_requested,
+                                only_pages=pages or None)
                             if deep_result.status != "error":
                                 _merge(result, deep_result.verdicts)
                                 result.pages_checked = max(
