@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.3.6-lite"
+VERSION = "1.3.7-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -329,11 +329,25 @@ def scan_pdf(path: Path, ocr: OcrEngine, deep: bool = False,
     from PIL import Image
     pdf = pdfium.PdfDocument(path.read_bytes())  # bytes: PDFium mishandles Arabic filenames on Windows
     total_pages = len(pdf)
-    if log and total_pages > 30:
+    # Large scanned files: OCR a sample of pages instead of the whole book
+    # (the text layer above still covers every page). First pages, last
+    # pages and an even spread in between.
+    sample_pages = None
+    if not deep and not only_pages and total_pages > 40:
+        picks = set(range(1, 11)) | set(range(total_pages - 4, total_pages + 1))
+        step = max(1, total_pages // 15)
+        picks |= set(range(1, total_pages + 1, step))
+        sample_pages = picks
+        if log:
+            log(f"   📖 ملف كبير ({total_pages} صفحة): هفحص عينة "
+                f"{len(sample_pages)} صفحة بالـOCR بدل الملف كله")
+    elif log and total_pages > 30:
         log(f"   📖 ملف كبير: {total_pages} صفحة، هياخد وقت شوية…")
     try:
         for i in range(total_pages):
             if only_pages and (i + 1) not in only_pages:
+                continue
+            if sample_pages and (i + 1) not in sample_pages:
                 continue
             if log and total_pages > 30 and i and i % 10 == 0:
                 log(f"   … وصلت صفحة {i} من {total_pages}")
