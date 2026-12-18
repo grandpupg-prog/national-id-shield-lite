@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.2.0-lite"
+VERSION = "1.3.0-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -383,6 +383,8 @@ class ScanConfig:
     recursive: bool = True
     file_types: str = "all"     # all | images | pdf
     extract_txt: bool = False   # EXPERIMENTAL: write extracted IDs to .txt
+    quiet: bool = False         # limit OCR threads (fans stay quiet)
+    auto_deep_review: bool = True  # deep-recheck probable files before placing
 
 
 class Organiser:
@@ -395,10 +397,11 @@ class Organiser:
         self.cfg = config
         self.log = log or (lambda _m: None)
         self.progress = progress or (lambda _d, _t, _r: None)
-        self.ocr = OcrEngine(log=self.log)
+        self.ocr = OcrEngine(log=self.log, quiet=config.quiet)
         self.stop_requested = False
         self.counts = {"confirmed": 0, "probable": 0, "clean": 0,
                        "error": 0, "skipped": 0}
+        self._hash_cache: dict = {}  # sha256 -> (status, verdicts, pages, error)
 
     # -- state ---------------------------------------------------------
     @property

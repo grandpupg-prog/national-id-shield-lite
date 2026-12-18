@@ -81,5 +81,9 @@ def download_and_install(info: dict) -> Path:
 
 def restart() -> None:
     import subprocess
-    subprocess.Popen([sys.executable] + sys.argv[1:])
+    # Clear PyInstaller onefile markers so the new process extracts its own
+    # temp folder instead of reusing (and losing) this process's one.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("_MEIPASS", "_PYI"))}
+    subprocess.Popen([sys.executable] + sys.argv[1:], env=env)
     os._exit(0)
