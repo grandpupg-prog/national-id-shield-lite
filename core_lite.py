@@ -25,7 +25,7 @@ from typing import Callable, Iterable, Optional
 
 APP_NAME = "National ID Shield Lite"
 APP_NAME_AR = "عازل الأرقام القومية — الخفيفة"
-VERSION = "1.3.8-lite"
+VERSION = "1.3.9-lite"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif"}
 PDF_EXTS = {".pdf"}
@@ -531,7 +531,13 @@ class Organiser:
             folder.mkdir(parents=True, exist_ok=True)
             txt_path = folder / (result.path.stem + ".txt")
         # One national ID per line, nothing else (user request).
-        lines = [v.digits for v in result.verdicts]
+        # Only complete 14-digit numbers are saved; partial reads are skipped.
+        lines = []
+        for v in result.verdicts:
+            if len(v.digits) == 14 and v.digits not in lines:
+                lines.append(v.digits)
+        if not lines:
+            return
         txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self.log(f"🧪 تجريبي: اتكتب {txt_path.name} فيه "
                  f"{len(result.verdicts)} رقم — خلي بالك، فيه الأرقام كاملة.")
